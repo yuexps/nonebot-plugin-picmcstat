@@ -27,6 +27,7 @@ class ConfigClass(BaseModel):
     query_twice: bool = True
     java_protocol_version: int = 777
     enable_auto_detect: bool = True
+    enable_terraria_auto_detect: bool = False
 
     @field_validator("font", mode="before")
     def transform_to_list(cls, v: Any):  # noqa: N805

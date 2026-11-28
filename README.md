@@ -172,7 +172,7 @@ plugins = [
   （注意，nb2 以 JSON 格式解析配置项，所以当你要在正则表达式里表示`\`时，你需要将其转义为`\\`）
 - `host` - 要查询的服务器地址，格式为 `<IP>[:端口]`，  
   例如 `hypixel.net` 或 `example.com:1919`
-- `type` - 要查询服务器的类型，`je` 表示 Java 版服，`be` 表示基岩版服，`auto` 代表自动检测
+- `type` - 要查询服务器的类型，`je` 表示 Java 版服，`be` 表示基岩版服，`tr`（或 `tmod`）表示泰拉瑞亚 / tModLoader / TShock 服，`auto` 代表自动检测
 - `whitelist` - （仅支持 OneBot V11 适配器）群聊白名单，只有里面列出的群号可以查询，可以不填来对所有群开放查询
 
 最终的配置项看起来是这样子的，当你发送 `查服` 时，机器人会把 EaseCation 服务器的状态发送出来
@@ -185,12 +185,12 @@ MCSTAT_SHORTCUTS='
 '
 ```
 
-### `MCSTAT_RESOLVE_DNS` - 是否由插件解析 DNS 记录
+### `MCSTAT_RESOLVE_DNS` - 是否由插件通过阿里云 DoH 解析 DNS 记录
 
 默认：`True`
 
-是否由插件解析一遍 DNS 记录后再进行查询，  
-如果你的服务器在运行 Clash 等拦截了 DNS 解析的软件，且查询部分地址时遇到了问题，请尝试关闭此配置项  
+是否由插件通过阿里云 DoH（`https://223.5.5.5/dns-query` / `https://223.6.6.6/dns-query`，不使用系统 DNS）解析 DNS 记录后再进行查询，  
+如果你的网络环境存在特殊代理或内网域名解析需求，可以尝试关闭此配置项  
 此配置项不影响 Java 服务器的 SRV 记录解析
 
 ### `MCSTAT_RESOLVE_DNS_IPV6` - 是否启用 IPv6 解析
@@ -218,6 +218,13 @@ MCSTAT_SHORTCUTS='
 默认：`True`
 
 如设为 `False` 将默认指定为 Java 版
+
+### `MCSTAT_ENABLE_TERRARIA_AUTO_DETECT` - 自动检测模式是否回退尝试泰拉瑞亚
+
+默认：`False`
+
+当地址显式指定 `7777` 或 `7878` 端口时，`motd` 自动检测会直接优先探测泰拉瑞亚；  
+开启此配置项后，对未指定或其它端口的地址在 MC 查询失败后也会自动尝试泰拉瑞亚探测（也可直接使用 `motdtr` / `motdtmod` / `motdtm` 指令）
 
 ## 🎉 使用
 

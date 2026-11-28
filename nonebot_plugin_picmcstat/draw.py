@@ -16,13 +16,21 @@ from pil_utils import BuildImage, Text2Image
 
 from .config import config
 from .const import CODE_COLOR, GAME_MODE_MAP, STROKE_COLOR, ServerType, ServerTypeRaw
+from .nethernet import query_nethernet_http
 from .res import DEFAULT_ICON_RES, DIRT_RES, GRASS_RES
+from .terraria import (
+    TERRARIA_DEFAULT_PORT,
+    TSHOCK_REST_DEFAULT_PORT,
+    TerrariaStatusResponse,
+    query_terraria,
+)
 from .util import (
     BBCodeTransformer,
     chunks,
     format_mod_list,
     get_latency_color,
     resolve_ip,
+    split_host_port,
     split_motd_lines,
     trim_motd,
 )
@@ -41,6 +49,7 @@ LIST_GAP = 12
 
 JE_HEADER = "[MCJE服务器信息]"
 BE_HEADER = "[MCBE服务器信息]"
+TR_HEADER = "[泰拉瑞亚服务器信息]"
 AUTO_HEADER = "[MC服务器信息]"
 SUCCESS_TITLE = "请求成功"
 DEFAULT_ERR_TITLE = "出错了！"
@@ -195,6 +204,8 @@ def get_header_by_svr_type(svr_type: ServerType) -> str:
         return JE_HEADER
     if svr_type == "be":
         return BE_HEADER
+    if svr_type in {"tr", "tmod"}:
+        return TR_HEADER
     return AUTO_HEADER
 
 
@@ -289,6 +300,7 @@ def draw_help(svr_type: ServerType) -> BytesIO:
     extra_txt = [
         f"查询Java版服务器: {prefix}motdje <服务器IP>",
         f"查询基岩版服务器: {prefix}motdpe <服务器IP>",
+        f"查询泰拉瑞亚服务器: {prefix}motdtr <服务器IP>",
     ]
     if config.enable_auto_detect:
         extra_txt.append(f"自动检测服务器类型: {prefix}motd <服务器IP>")
@@ -414,6 +426,63 @@ def draw_bedrock(res: BedrockStatusResponse, addr: str) -> BytesIO:
     return build_img(BE_HEADER, SUCCESS_TITLE, extra=grid)
 
 
+def draw_terraria(res: TerrariaStatusResponse, addr: str) -> BytesIO:
+    """绘制泰拉瑞亚 / tModLoader / TShock 服务器状态图片。"""
+    l_style = partial(ex_default_style, color_code="7")
+    grid = ImageGrid(align_items=False)
+    grid.append_line(ex_default_style(res.server_name))
+    if config.show_addr:
+        grid.append_line(l_style("测试地址: "), addr)
+
+    if res.protocol == "tcp":
+        status_text = (
+            "在线 (需要密码)"
+            if res.password_protected is True
+            else "在线 (无需密码)"
+            if res.password_protected is False
+            else "在线 (TCP响应)"
+        )
+        grid.append_line(l_style("服务状态: "), ex_default_style(status_text, "a"))
+        if res.notice:
+            grid.append_line(
+                l_style("服务提示: "),
+                ex_default_style(res.notice).wrap((MIN_WIDTH * 1.5) - MARGIN * 2),
+            )
+    else:
+        if res.world_name:
+            grid.append_line(l_style("世界名称: "), res.world_name)
+        if res.version:
+            grid.append_line(l_style("游戏版本: "), res.version)
+        if res.players_online is not None and res.players_max is not None:
+            online_percent = (
+                f"{res.players_online / res.players_max * 100:.2f}"
+                if res.players_max
+                else "?.??"
+            )
+            grid.append_line(
+                l_style("当前人数: "),
+                f"{res.players_online}/{res.players_max} ({online_percent}%)",
+            )
+        if res.password_protected is not None:
+            grid.append_line(
+                l_style("密码保护: "),
+                "需要" if res.password_protected else "无需",
+            )
+
+    if config.show_delay:
+        grid.append_line(
+            l_style("测试延迟: "),
+            ex_default_style(f"{res.latency:.2f}ms", get_latency_color(res.latency)),
+        )
+    if res.players:
+        grid.append_line(
+            l_style("玩家列表: "),
+            ImageGrid.from_list([ex_default_style(x) for x in res.players]),
+        )
+
+    return build_img(TR_HEADER, SUCCESS_TITLE, extra=grid)
+
+
 def _flatten_exceptions(e: BaseException) -> list[BaseException]:
     if isinstance(e, BaseExceptionGroup):
         return [sub for child in e.exceptions for sub in _flatten_exceptions(child)]
@@ -473,11 +542,13 @@ def draw_error(
 
 
 def draw_resp(
-    resp: JavaStatusResponse | BedrockStatusResponse,
+    resp: JavaStatusResponse | BedrockStatusResponse | TerrariaStatusResponse,
     addr: str,
 ) -> BytesIO:
     if isinstance(resp, JavaStatusResponse):
         return draw_java(resp, addr)
+    if isinstance(resp, TerrariaStatusResponse):
+        return draw_terraria(resp, addr)
     return draw_bedrock(resp, addr)
 
 
@@ -496,16 +567,84 @@ def is_ipv6_unreachable_error(e: BaseException) -> bool:
     return False
 
 
+async def _query_bedrock(
+    ip: str,
+    *,
+    resolve_dns_ipv6: bool | None = None,
+) -> BedrockStatusResponse:
+    """查询基岩版服务器状态，兼容 RakNet、NetherNet 以及 HTTPS/重定向反代。"""
+    raw_host, raw_port = split_host_port(ip)
+    effective_port = raw_port or BedrockServer.DEFAULT_PORT
+
+    async def _query_standard() -> BedrockStatusResponse:
+        host, port = await resolve_ip(ip, False, resolve_dns_ipv6=resolve_dns_ipv6)
+        svr = BedrockServer(host, port)
+        if config.query_twice:
+            await svr.async_status()  # 第一次延迟通常不准
+        return await svr.async_status()
+
+    async def _query_nethernet(*, prefer_https: bool) -> BedrockStatusResponse:
+        if config.query_twice:
+            await query_nethernet_http(
+                raw_host,
+                effective_port,
+                prefer_https=prefer_https,
+                resolve_dns_ipv6=resolve_dns_ipv6,
+            )
+        return await query_nethernet_http(
+            raw_host,
+            effective_port,
+            prefer_https=prefer_https,
+            resolve_dns_ipv6=resolve_dns_ipv6,
+        )
+
+    if effective_port == 443:
+        try:
+            return await _query_nethernet(prefer_https=True)
+        except Exception as https_err:
+            if is_ipv6_unreachable_error(https_err) or "Server returned HTTP" in str(https_err):
+                raise
+            logger.debug(
+                f"HTTPS NetherNet query failed for {ip}: "
+                f"{https_err.__class__.__name__}: {https_err}",
+            )
+            return await _query_standard()
+
+    try:
+        return await _query_standard()
+    except Exception as std_err:
+        if is_ipv6_unreachable_error(std_err):
+            raise
+        logger.debug(
+            f"Standard Bedrock query failed for {ip}, trying HTTP/HTTPS NetherNet: "
+            f"{std_err.__class__.__name__}: {std_err}",
+        )
+        try:
+            return await _query_nethernet(prefer_https=False)
+        except Exception as fallback_err:
+            logger.debug(
+                f"HTTP/HTTPS NetherNet fallback failed for {ip}: "
+                f"{fallback_err.__class__.__name__}: {fallback_err}",
+            )
+            raise std_err from None
+
+
 async def draw(ip: str, svr_type: ServerType) -> BytesIO:
     async def _inner(t: ServerTypeRaw, *, resolve_dns_ipv6: bool | None = None) -> BytesIO:
-        is_java = t == "je"
-        host, port = await resolve_ip(ip, is_java, resolve_dns_ipv6=resolve_dns_ipv6)
+        if t == "je":
+            host, port = await resolve_ip(ip, True, resolve_dns_ipv6=resolve_dns_ipv6)
+            svr = JavaServer(host, port)
+            kw = {"version": config.java_protocol_version}
+            if config.query_twice:
+                await svr.async_status(**kw)  # 第一次延迟通常不准
+            resp = await svr.async_status(**kw)
+            return draw_resp(resp, ip)
 
-        svr = JavaServer(host, port) if is_java else BedrockServer(host, port)
-        kw = {"version": config.java_protocol_version} if is_java else {}
-        if config.query_twice:
-            await svr.async_status(**kw)  # 第一次延迟通常不准
-        resp = await svr.async_status(**kw)
+        if t in {"tr", "tmod"}:
+            resp = await query_terraria(ip, resolve_dns_ipv6=resolve_dns_ipv6)
+            return draw_resp(resp, ip)
+
+        resp = await _query_bedrock(ip, resolve_dns_ipv6=resolve_dns_ipv6)
         return draw_resp(resp, ip)
 
     async def _inner_with_fallback(t: ServerTypeRaw) -> BytesIO:
@@ -532,23 +671,23 @@ async def draw(ip: str, svr_type: ServerType) -> BytesIO:
         if svr_type != "auto":
             return await _inner_with_fallback(svr_type)
 
-        # auto
-        try:
-            return await _inner_with_fallback("je")
-        except Exception as e:
-            logger.exception("获取JE服务器状态/画服务器状态图出错")
-            je_exc = e
-        try:
-            return await _inner_with_fallback("be")
-        except Exception as e:
-            logger.exception("获取BE服务器状态/画服务器状态图出错")
-            be_exc = e
-        return draw_error(
-            svr_type,
-            ("JE", je_exc),
-            ("BE", be_exc),
-            title="所有尝试皆出错",
+        # auto: 若显式指定 7777/7878 优先尝试泰拉瑞亚，避免普通 MC 失败耗时增加
+        _, raw_port = split_host_port(ip)
+        is_tr_port = raw_port in {TERRARIA_DEFAULT_PORT, TSHOCK_REST_DEFAULT_PORT}
+        auto_order: list[tuple[str, ServerTypeRaw]] = (
+            [("TR", "tr"), ("JE", "je"), ("BE", "be")]
+            if is_tr_port
+            else [("JE", "je"), ("BE", "be")]
+            + ([("TR", "tr")] if config.enable_terraria_auto_detect else [])
         )
+        errors: list[tuple[str, Exception]] = []
+        for label, candidate in auto_order:
+            try:
+                return await _inner_with_fallback(candidate)
+            except Exception as e:
+                logger.exception(f"获取{label}服务器状态/画服务器状态图出错")
+                errors.append((label, e))
+        return draw_error(svr_type, *errors, title="所有尝试皆出错")
 
     except Exception as e:
         logger.exception("获取服务器状态/画服务器状态图出错")

@@ -9,7 +9,7 @@ from mcstatus.motd.components import (
     JavaMinecraftColor,
 )
 
-ServerTypeRaw: TypeAlias = Literal["je", "be"]
+ServerTypeRaw: TypeAlias = Literal["je", "be", "tr", "tmod"]
 ServerType: TypeAlias = Literal[ServerTypeRaw, "auto"]
 
 CODE_COLOR = {

@@ -27,6 +27,12 @@ motdpe_matcher = on_command(
     priority=98,
     state={"svr_type": "be"},
 )
+motdtr_matcher = on_command(
+    "motdtr",
+    aliases={"motdtmod", "motdtm"},
+    priority=98,
+    state={"svr_type": "tr"},
+)
 motd_matcher = on_command(
     "motd",
     priority=99,
@@ -48,6 +54,7 @@ async def finish_with_query(ip: str, svr_type: ServerType) -> NoReturn:
 @motd_matcher.handle()
 @motdje_matcher.handle()
 @motdpe_matcher.handle()
+@motdtr_matcher.handle()
 async def _(
     state: T_State,
     arg_msg: Message = CommandArg(),
