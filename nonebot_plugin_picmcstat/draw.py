@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Optional, TypeAlias, Union, cast
 
 from mcstatus import BedrockServer, JavaServer
 from mcstatus.motd import Motd
-from mcstatus.status_response import JavaStatusResponse
+from mcstatus.responses import BedrockStatusResponse, JavaStatusResponse
 from nonebot import get_driver
 from nonebot.log import logger
 from PIL.Image import Resampling
@@ -28,7 +28,6 @@ from .util import (
 )
 
 if TYPE_CHECKING:
-    from mcstatus.responses import BedrockStatusResponse
     from pil_utils.typing import ColorType
 
 MARGIN = 32
@@ -304,7 +303,8 @@ def draw_java(res: JavaStatusResponse, addr: str) -> BytesIO:
     # there're no line spacing in Text2Image since pil-utils 0.2.0
     # so we split lines there then manually add the space
     motd = [
-        transformer.transform(x) for x in split_motd_lines(trim_motd(res.motd.parsed))
+        transformer.transform(x)
+        for x in split_motd_lines(trim_motd(res.motd.parsed), bedrock=res.motd.bedrock)
     ]
     online_percent = (
         f"{res.players.online / res.players.max * 100:.2f}"
@@ -315,10 +315,15 @@ def draw_java(res: JavaStatusResponse, addr: str) -> BytesIO:
     mod_svr_type: str | None = None
     mod_list: list[str] | None = None
     if mod_info := res.raw.get("modinfo"):
-        if tmp := mod_info.get("type"):
+        if isinstance(mod_info, dict) and isinstance(
+            tmp := mod_info.get("type"),
+            str,
+        ):
             mod_svr_type = tmp
-        if tmp := (mod_info.get("mods") or mod_info.get("modList")):
-            mod_list = format_mod_list(tmp)
+    if res.forge_data and res.forge_data.mods:
+        mod_list = format_mod_list(res.forge_data.mods)
+    elif mod_info and (tmp := (mod_info.get("mods") or mod_info.get("modList"))):
+        mod_list = format_mod_list(tmp)
 
     l_style = partial(ex_default_style, color_code="7")
     grid = ImageGrid(align_items=False)
@@ -369,10 +374,11 @@ def draw_java(res: JavaStatusResponse, addr: str) -> BytesIO:
     return build_img(JE_HEADER, SUCCESS_TITLE, icon=icon, extra=grid)
 
 
-def draw_bedrock(res: "BedrockStatusResponse", addr: str) -> BytesIO:
+def draw_bedrock(res: BedrockStatusResponse, addr: str) -> BytesIO:
     transformer = BBCodeTransformer(bedrock=res.motd.bedrock)
     motd = (
-        transformer.transform(x) for x in split_motd_lines(trim_motd(res.motd.parsed))
+        transformer.transform(x)
+        for x in split_motd_lines(trim_motd(res.motd.parsed), bedrock=res.motd.bedrock)
     )
     online_percent = (
         f"{int(res.players.online) / int(res.players.max) * 100:.2f}"
@@ -387,7 +393,7 @@ def draw_bedrock(res: "BedrockStatusResponse", addr: str) -> BytesIO:
     if config.show_addr:
         grid.append_line(l_style("测试地址: "), addr)
     grid.append_line(l_style("协议版本: "), str(res.version.protocol))
-    grid.append_line(l_style("游戏版本: "), res.version.version)
+    grid.append_line(l_style("游戏版本: "), res.version.name)
     grid.append_line(
         l_style("当前人数: "),
         f"{res.players.online}/{res.players.max} ({online_percent}%)",
@@ -408,7 +414,19 @@ def draw_bedrock(res: "BedrockStatusResponse", addr: str) -> BytesIO:
     return build_img(BE_HEADER, SUCCESS_TITLE, extra=grid)
 
 
-def parse_error(e: Exception) -> tuple[str, str]:
+def _flatten_exceptions(e: BaseException) -> list[BaseException]:
+    if isinstance(e, BaseExceptionGroup):
+        return [sub for child in e.exceptions for sub in _flatten_exceptions(child)]
+    return [e]
+
+
+def parse_error(e: BaseException) -> tuple[str, str]:
+    if isinstance(e, BaseExceptionGroup):
+        subs = _flatten_exceptions(e)
+        if subs and all(isinstance(sub, TimeoutError) for sub in subs):
+            return "请求超时", ""
+        details = list(dict.fromkeys(join_strings(*parse_error(sub)) for sub in subs))
+        return DEFAULT_ERR_TITLE, "; ".join(details)
     if isinstance(e, TimeoutError):
         return "请求超时", ""
     if isinstance(e, socket.gaierror):
@@ -455,7 +473,7 @@ def draw_error(
 
 
 def draw_resp(
-    resp: Union[JavaStatusResponse, "BedrockStatusResponse"],
+    resp: JavaStatusResponse | BedrockStatusResponse,
     addr: str,
 ) -> BytesIO:
     if isinstance(resp, JavaStatusResponse):
@@ -465,6 +483,8 @@ def draw_resp(
 
 def is_ipv6_unreachable_error(e: BaseException) -> bool:
     """Check if exception is due to IPv6 network being unreachable."""
+    if isinstance(e, BaseExceptionGroup):
+        return any(is_ipv6_unreachable_error(sub) for sub in e.exceptions)
     if isinstance(e, OSError) and e.errno in (
         errno.ENETUNREACH,
         errno.EHOSTUNREACH,

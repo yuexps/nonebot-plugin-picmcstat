@@ -25,7 +25,7 @@ class ConfigClass(BaseModel):
     resolve_dns: bool = True
     resolve_dns_ipv6: bool = True
     query_twice: bool = True
-    java_protocol_version: int = 772
+    java_protocol_version: int = 777
     enable_auto_detect: bool = True
 
     @field_validator("font", mode="before")

@@ -6,13 +6,13 @@ authors = [{ name = "LgCookie", email = "lgc2333@126.com" }]
 dependencies = [
     "nonebot2>=2.4.3",
     "nonebot-plugin-alconna>=0.59.4",
-    "mcstatus>=12.0.5",
+    "mcstatus>=15.0.0",
     "pil-utils>=0.2.2",
     "punycode>=0.2.1",
     "dnspython>=2.7.0",
     "cookit[pydantic]>=0.13.0",
 ]
-requires-python = ">=3.10,<4.0"
+requires-python = ">=3.11,<4.0"
 readme = "README.md"
 license = { text = "MIT" }
 

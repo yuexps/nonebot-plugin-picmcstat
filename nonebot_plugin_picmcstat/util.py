@@ -1,18 +1,22 @@
 import random
 import re
 import string
-from collections.abc import Iterator, Sequence
-from typing import TYPE_CHECKING, TypeVar, cast
+from collections.abc import Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import dns.asyncresolver
 import dns.rdatatype as rd
 from mcstatus.motd.components import (
-    Formatting,
-    MinecraftColor,
+    AnyFormatting,
+    AnyMinecraftColor,
+    BedrockFormatting,
+    BedrockMinecraftColor,
+    JavaFormatting,
+    JavaMinecraftColor,
     ParsedMotdComponent,
     WebColor,
 )
-from mcstatus.motd.transformers import PlainTransformer
+from mcstatus.responses import ForgeDataMod
 from nonebot import logger
 
 from .config import config
@@ -29,7 +33,6 @@ from .const import (
 
 if TYPE_CHECKING:
     from dns.rdtypes.IN.SRV import SRV as SRVRecordAnswer  # noqa: N811
-    from mcstatus.forge_data import RawForgeDataMod
 
 RANDOM_CHAR_TEMPLATE = f"{string.ascii_letters}{string.digits}!§$%&?#"
 WHITESPACE_EXCLUDE_NEWLINE = string.whitespace.replace("\n", "")
@@ -57,11 +60,13 @@ def replace_format_code(txt: str, new_str: str = "") -> str:
     return re.sub(FORMAT_CODE_REGEX, new_str, txt)
 
 
-def format_mod_list(li: list["RawForgeDataMod"] | list[str]) -> list[str]:
-    def mapping_func(it: "RawForgeDataMod | str") -> str | None:
+def format_mod_list(li: Sequence[ForgeDataMod | Mapping[str, Any] | str]) -> list[str]:
+    def mapping_func(it: ForgeDataMod | Mapping[str, Any] | str) -> str | None:
         if isinstance(it, str):
             return it
-        if isinstance(it, dict) and (name := (it.get("modid") or it.get("modId"))):
+        if isinstance(it, ForgeDataMod):
+            return f"{it.name}-{it.marker}" if it.marker else it.name
+        if isinstance(it, Mapping) and (name := (it.get("modid") or it.get("modId"))):
             version = it.get("version") or it.get("modmarker")
             return f"{name}-{version}" if version else name
         return None
@@ -185,12 +190,19 @@ def trim_motd(motd: list[ParsedMotdComponent]) -> list[ParsedMotdComponent]:
     return [x for x in modified_motd if x]
 
 
-def split_motd_lines(motd: Sequence[ParsedMotdComponent]):
+def split_motd_lines(
+    motd: Sequence[ParsedMotdComponent],
+    *,
+    bedrock: bool = False,
+) -> list[list[ParsedMotdComponent]]:
     lines: list[list[ParsedMotdComponent]] = []
+    reset_token: AnyFormatting = (
+        BedrockFormatting.RESET if bedrock else JavaFormatting.RESET
+    )
 
     current_line: list[ParsedMotdComponent] = []
-    using_color: MinecraftColor | WebColor | None = None
-    using_formats: list[Formatting] = []
+    using_color: AnyMinecraftColor | WebColor | None = None
+    using_formats: list[AnyFormatting] = []
 
     for comp in motd:
         if isinstance(comp, str) and "\n" in comp:
@@ -205,7 +217,7 @@ def split_motd_lines(motd: Sequence[ParsedMotdComponent]):
             for line in str_lines:
                 if line:
                     current_line.append(line)
-                current_line.append(Formatting.RESET)
+                current_line.append(reset_token)
                 lines.append(current_line)
 
                 current_line = []
@@ -219,11 +231,11 @@ def split_motd_lines(motd: Sequence[ParsedMotdComponent]):
 
             continue
 
-        if isinstance(comp, MinecraftColor | WebColor):
+        if isinstance(comp, (JavaMinecraftColor, BedrockMinecraftColor, WebColor)):
             using_color = comp
 
-        elif isinstance(comp, Formatting):
-            if comp is Formatting.RESET:
+        elif isinstance(comp, (JavaFormatting, BedrockFormatting)):
+            if comp.name == "RESET":
                 using_color = None
                 using_formats = []
             else:
@@ -237,38 +249,61 @@ def split_motd_lines(motd: Sequence[ParsedMotdComponent]):
     return lines
 
 
-class BBCodeTransformer(PlainTransformer):
+class BBCodeTransformer:
+    """将 mcstatus 解析后的 MOTD 组件列表转换为 pil-utils BBCode 字符串。"""
+
     def __init__(self, *, bedrock: bool = False) -> None:
         self.bedrock = bedrock
-        self.on_reset = []
+        self.on_reset: list[str] = []
 
     def transform(self, motd_components: Sequence[ParsedMotdComponent]) -> str:
         self.on_reset = []
-        return super().transform(motd_components)
-
-    def _format_output(self, results: list[str]) -> str:
-        text = super()._format_output(results) + "".join(reversed(self.on_reset))
+        results = [self._handle_component(comp) for comp in motd_components]
+        text = "".join(results) + "".join(reversed(self.on_reset))
         return re.sub(
             OBFUSCATED_PLACEHOLDER_REGEX,
             lambda m: (random_char(len(i)) if (i := m.group("inner")) else ""),
             text,
         )
 
-    def _handle_minecraft_color(self, element: MinecraftColor, /) -> str:
-        stroke_map = ENUM_STROKE_COLOR_BEDROCK if self.bedrock else ENUM_STROKE_COLOR
-        color_map = ENUM_CODE_COLOR_BEDROCK if self.bedrock else ENUM_CODE_COLOR
+    def _reset_styles(self) -> str:
+        to_return = "".join(reversed(self.on_reset))
+        self.on_reset = []
+        return to_return
+
+    def _handle_component(self, comp: ParsedMotdComponent) -> str:
+        if isinstance(comp, str):
+            return comp
+        if isinstance(comp, (JavaMinecraftColor, BedrockMinecraftColor)):
+            return self._reset_styles() + self._handle_minecraft_color(comp)
+        if isinstance(comp, WebColor):
+            return self._handle_web_color(comp)
+        if isinstance(comp, (JavaFormatting, BedrockFormatting)):
+            return self._handle_formatting(comp)
+        return ""
+
+    def _handle_minecraft_color(self, element: AnyMinecraftColor, /) -> str:
+        is_bedrock = isinstance(element, BedrockMinecraftColor)
+        stroke = (
+            ENUM_STROKE_COLOR_BEDROCK[element]
+            if is_bedrock
+            else ENUM_STROKE_COLOR[element]
+        )
+        color = (
+            ENUM_CODE_COLOR_BEDROCK[element]
+            if is_bedrock
+            else ENUM_CODE_COLOR[element]
+        )
         self.on_reset.append("[/color][/stroke]")
-        return f"[stroke={stroke_map[element]}][color={color_map[element]}]"
+        return f"[stroke={stroke}][color={color}]"
 
     def _handle_web_color(self, element: WebColor, /) -> str:
         self.on_reset.append("[/color][/stroke]")
         return f"[stroke={STROKE_COLOR['f']}][color={element.hex}]"
 
-    def _handle_formatting(self, element: Formatting, /) -> str:
-        if element is Formatting.RESET:
-            to_return = "".join(self.on_reset)
-            self.on_reset = []
-            return to_return
+    def _handle_formatting(self, element: AnyFormatting, /) -> str:
+        if element.name == "RESET":
+            return self._reset_styles()
         start, end = ENUM_STYLE_BBCODE[element]
         self.on_reset.append(end)
         return start
