@@ -194,10 +194,10 @@ def _query_tcp_sync(host: str, port: int, timeout: float) -> TerrariaStatusRespo
     payload = struct.pack("B", len(version_bytes)) + version_bytes
     packet = struct.pack("<HB", 2 + 1 + len(payload), TERRARIA_PACKET_CONNECT) + payload
 
-    start = perf_counter()
     sock = socket.create_connection((host, port), timeout=timeout)
     try:
         sock.settimeout(timeout)
+        start = perf_counter()
         sock.sendall(packet)
         header = _recv_exact(sock, 3)
         latency = (perf_counter() - start) * 1000
@@ -235,9 +235,9 @@ def _query_tshock_sync(
 ) -> TerrariaStatusResponse:
     """通过 TShock REST API (/v2/server/status) 查询完整服务器状态。"""
     conn = http.client.HTTPConnection(host, port, timeout=timeout)
-    start = perf_counter()
     try:
         conn.sock = socket.create_connection((resolved_ip, port), timeout=timeout)
+        start = perf_counter()
         conn.request("GET", "/v2/server/status?players=true", headers={"Accept": "application/json"})
         resp = conn.getresponse()
         body = resp.read(MAX_HTTP_RESPONSE_SIZE + 1)

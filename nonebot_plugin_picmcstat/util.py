@@ -4,7 +4,9 @@ import random
 import re
 import string
 import urllib.request
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
+from time import monotonic
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import dns.message
@@ -49,7 +51,13 @@ DOH_HEADERS = {
     "Accept": "application/dns-message",
 }
 DOH_TIMEOUT = 5.0
+DOH_CACHE_MAX_SIZE = 256
+DOH_CACHE_MIN_TTL = 5.0
+DOH_CACHE_MAX_TTL = 60.0
 MAX_CNAME_DEPTH = 5
+
+_DOH_CACHE: OrderedDict[tuple[str, rd.RdataType], tuple[float, dns.message.Message]] = OrderedDict()
+_DOH_INFLIGHT: dict[tuple[str, rd.RdataType], asyncio.Future[dns.message.Message]] = {}
 
 T = TypeVar("T")
 
@@ -136,8 +144,72 @@ def _query_doh_sync(host: str, rd_type: rd.RdataType) -> dns.message.Message:
     raise last_err
 
 
+def _extract_doh_ttl(msg: dns.message.Message) -> float:
+    """提取 DoH 响应的有效 TTL 并钳制在合理区间内。"""
+    ttls = [rrset.ttl for rrset in msg.answer if rrset.ttl > 0]
+    if not ttls:
+        ttls = [rrset.ttl for rrset in msg.authority if rrset.ttl > 0]
+    raw_ttl = float(min(ttls)) if ttls else DOH_CACHE_MIN_TTL
+    return max(DOH_CACHE_MIN_TTL, min(raw_ttl, DOH_CACHE_MAX_TTL))
+
+
+def _get_cached_doh(key: tuple[str, rd.RdataType]) -> dns.message.Message | None:
+    entry = _DOH_CACHE.get(key)
+    if entry is None:
+        return None
+    expire_at, msg = entry
+    if monotonic() >= expire_at:
+        _DOH_CACHE.pop(key, None)
+        return None
+    _DOH_CACHE.move_to_end(key)
+    return msg
+
+
+def _store_cached_doh(key: tuple[str, rd.RdataType], msg: dns.message.Message) -> None:
+    if msg.rcode() != dns.rcode.NOERROR:
+        return
+    _DOH_CACHE[key] = (monotonic() + _extract_doh_ttl(msg), msg)
+    _DOH_CACHE.move_to_end(key)
+    while len(_DOH_CACHE) > DOH_CACHE_MAX_SIZE:
+        _DOH_CACHE.popitem(last=False)
+
+
 async def query_doh(host: str, rd_type: rd.RdataType) -> dns.message.Message:
-    return await asyncio.to_thread(_query_doh_sync, host, rd_type)
+    """带 TTL 缓存与并发同飞去重的 DoH 查询。"""
+    key = (_encode_dns_name(host).lower(), rd_type)
+    if cached := _get_cached_doh(key):
+        return cached
+
+    task = _DOH_INFLIGHT.get(key)
+    if task is None:
+        task = asyncio.create_task(asyncio.to_thread(_query_doh_sync, host, rd_type))
+        _DOH_INFLIGHT[key] = task
+
+        def _on_done(t: asyncio.Task[dns.message.Message]) -> None:
+            if _DOH_INFLIGHT.get(key) is t:
+                _DOH_INFLIGHT.pop(key, None)
+            if t.cancelled():
+                return
+            if t.exception() is None:
+                _store_cached_doh(key, t.result())
+
+        task.add_done_callback(_on_done)
+
+    return await asyncio.shield(task)
+
+
+def _extract_record_or_cname(
+    resp: dns.message.Message,
+    rd_type: rd.RdataType,
+) -> tuple[str | None, str | None]:
+    """从 DNS 响应中提取目标类型记录或 CNAME 目标。"""
+    cname_target: str | None = None
+    for rrset in resp.answer:
+        if rrset.rdtype == rd_type and len(rrset) > 0:
+            return rrset[0].to_text().rstrip("."), None
+        if rrset.rdtype == rd.CNAME and len(rrset) > 0:
+            cname_target = rrset[0].to_text().rstrip(".")
+    return None, cname_target
 
 
 async def resolve_host(
@@ -157,32 +229,32 @@ async def resolve_host(
     if data_types is None:
         data_types = [rd.AAAA, rd.A] if resolve_dns_ipv6 else [rd.A]
 
-    for rd_type in data_types:
-        try:
-            resp = await query_doh(clean_host, rd_type)
-            if resp.rcode() != dns.rcode.NOERROR or not resp.answer:
-                continue
-        except Exception as e:
+    # 多记录类型并发查询，结果按 data_types 优先级依次选用
+    results = await asyncio.gather(
+        *(query_doh(clean_host, rt) for rt in data_types),
+        return_exceptions=True,
+    )
+
+    for rd_type, resp in zip(data_types, results):
+        if isinstance(resp, BaseException):
             logger.debug(
                 f"Failed to resolve {rd_type.name} record for {clean_host} via AliDNS DoH: "
-                f"{e.__class__.__name__}: {e}",
+                f"{resp.__class__.__name__}: {resp}",
             )
             continue
+        if resp.rcode() != dns.rcode.NOERROR or not resp.answer:
+            continue
 
-        cname_target: str | None = None
-        for rrset in resp.answer:
-            if rrset.rdtype == rd_type and len(rrset) > 0:
-                addr = rrset[0].to_text().rstrip(".")
-                logger.debug(f"Resolved {rd_type.name} record for {clean_host} via AliDNS DoH: {addr}")
-                if rd_type is rd.CNAME:
-                    return await resolve_host(
-                        addr,
-                        resolve_dns_ipv6=resolve_dns_ipv6,
-                        _depth=_depth + 1,
-                    )
-                return addr
-            if rrset.rdtype == rd.CNAME and len(rrset) > 0:
-                cname_target = rrset[0].to_text().rstrip(".")
+        addr, cname_target = _extract_record_or_cname(resp, rd_type)
+        if addr:
+            logger.debug(f"Resolved {rd_type.name} record for {clean_host} via AliDNS DoH: {addr}")
+            if rd_type is rd.CNAME:
+                return await resolve_host(
+                    addr,
+                    resolve_dns_ipv6=resolve_dns_ipv6,
+                    _depth=_depth + 1,
+                )
+            return addr
 
         if cname_target:
             resolved = await resolve_host(

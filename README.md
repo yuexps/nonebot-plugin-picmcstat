@@ -148,6 +148,12 @@ plugins = [
 
 默认：`False`
 
+### `MCSTAT_SHOW_NETHERNET_TARGET` - 是否在基岩版 NetherNet 状态图中显示最终落地节点
+
+默认：`False`
+
+开启后会在基岩版 NetherNet（如 443 跳转分流）查询结果图中额外显示一行 `实际节点`（仅保留 `host:port`，剥离路径与 query 参数），便于运维与分流节点排查；为避免在普通群聊中泄露后端源站地址，默认关闭
+
 ### `MCSTAT_SHOW_DELAY` - 是否显示测试延迟
 
 默认：`True`

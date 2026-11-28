@@ -3,6 +3,7 @@ import http.client
 import json
 import socket
 import ssl
+from dataclasses import dataclass
 from time import perf_counter
 from urllib.parse import urljoin, urlparse
 
@@ -70,8 +71,25 @@ class _ResolvedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _parse_nethernet_response(body: bytes, latency: float) -> BedrockStatusResponse:
-    """解析 NetherNet /v1/join 返回的 JSON 负载为 BedrockStatusResponse。"""
+@dataclass(frozen=True)
+class NetherNetStatusResponse(BedrockStatusResponse):
+    """携带最终落地节点信息的基岩版 NetherNet 状态响应。"""
+
+    final_endpoint: str | None = None
+
+
+def _format_endpoint(host: str, port: int) -> str:
+    """格式化最终节点地址（仅保留 host:port，剥离路径与 query）。"""
+    host_part = f"[{host}]" if ":" in host else host
+    return f"{host_part}:{port}"
+
+
+def _parse_nethernet_response(
+    body: bytes,
+    latency: float,
+    final_endpoint: str | None = None,
+) -> NetherNetStatusResponse:
+    """解析 NetherNet /v1/join 返回的 JSON 负载为 NetherNetStatusResponse。"""
     try:
         raw = json.loads(body)
     except ValueError as e:
@@ -101,7 +119,7 @@ def _parse_nethernet_response(body: bytes, latency: float) -> BedrockStatusRespo
         elif isinstance(game_type, str):
             gamemode = game_type
 
-    return BedrockStatusResponse(
+    return NetherNetStatusResponse(
         players=BedrockStatusPlayers(
             online=require_int("players"),
             max=require_int("maxPlayers"),
@@ -115,7 +133,35 @@ def _parse_nethernet_response(body: bytes, latency: float) -> BedrockStatusRespo
         latency=latency,
         map_name=map_name,
         gamemode=gamemode,
+        final_endpoint=final_endpoint,
     )
+
+
+def _build_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    resolved_ip: str,
+    timeout: float,
+) -> http.client.HTTPConnection:
+    return (
+        _ResolvedHTTPSConnection(host, port, resolved_ip, timeout)
+        if scheme == "https"
+        else _ResolvedHTTPConnection(host, port, resolved_ip, timeout)
+    )
+
+
+def _perform_timed_get(
+    conn: http.client.HTTPConnection,
+    target_path: str,
+) -> tuple[http.client.HTTPResponse, bytes, float]:
+    """在已建立的连接上发送 GET 请求并仅统计应用层往返耗时。"""
+    start = perf_counter()
+    conn.request("GET", target_path, headers=REQUEST_HEADERS)
+    resp = conn.getresponse()
+    body = resp.read(MAX_RESPONSE_SIZE + 1)
+    latency = (perf_counter() - start) * 1000
+    return resp, body, latency
 
 
 def _send_request_sync(
@@ -125,20 +171,30 @@ def _send_request_sync(
     target_path: str,
     resolved_ip: str,
     timeout: float,
+    measure_twice: bool = False,
 ) -> tuple[int, str | None, bytes, float]:
-    """同步发送单次 HTTP/HTTPS 请求，返回 (状态码, Location, 响应体, 延迟ms)。"""
-    conn = (
-        _ResolvedHTTPSConnection(host, port, resolved_ip, timeout)
-        if scheme == "https"
-        else _ResolvedHTTPConnection(host, port, resolved_ip, timeout)
-    )
-    start = perf_counter()
+    """同步发送单次 HTTP/HTTPS 请求（计时剥离 TCP/TLS 握手），可选复用连接二次测速。"""
+    conn = _build_connection(scheme, host, port, resolved_ip, timeout)
     try:
-        conn.request("GET", target_path, headers=REQUEST_HEADERS)
-        resp = conn.getresponse()
-        body = resp.read(MAX_RESPONSE_SIZE + 1)
-        latency = (perf_counter() - start) * 1000
-        return resp.status, resp.getheader("Location"), body, latency
+        conn.connect()
+        resp, body, latency = _perform_timed_get(conn, target_path)
+        status = resp.status
+        location = resp.getheader("Location")
+
+        if measure_twice and status == 200 and len(body) <= MAX_RESPONSE_SIZE:
+            try:
+                if resp.will_close:
+                    conn.close()
+                    conn = _build_connection(scheme, host, port, resolved_ip, timeout)
+                    conn.connect()
+                resp2, body2, latency2 = _perform_timed_get(conn, target_path)
+                if resp2.status == 200 and len(body2) <= MAX_RESPONSE_SIZE:
+                    return resp2.status, resp2.getheader("Location"), body2, latency2
+            except Exception:
+                # 二次测速偶发失败时安全回退到第一次成功结果
+                pass
+
+        return status, location, body, latency
     finally:
         conn.close()
 
@@ -155,7 +211,8 @@ async def query_nethernet_http(
     prefer_https: bool = True,
     resolve_dns_ipv6: bool | None = None,
     timeout: float = NETHERNET_TIMEOUT,
-) -> BedrockStatusResponse:
+    measure_twice: bool = False,
+) -> NetherNetStatusResponse:
     """通过 HTTP/HTTPS（支持 301/302 等跳转）查询基岩版 NetherNet 状态。"""
     current_url = _format_url("https" if prefer_https else "http", host, port, NETHERNET_PATH)
     tried_https = prefer_https
@@ -186,6 +243,7 @@ async def query_nethernet_http(
             target_path,
             resolved_ip,
             timeout,
+            measure_twice,
         )
 
         if status in REDIRECT_STATUS_CODES and location:
@@ -205,6 +263,10 @@ async def query_nethernet_http(
         if len(body) > MAX_RESPONSE_SIZE:
             raise OSError(f"NetherNet response exceeded {MAX_RESPONSE_SIZE} bytes")
 
-        return _parse_nethernet_response(body, latency)
+        return _parse_nethernet_response(
+            body,
+            latency,
+            final_endpoint=_format_endpoint(target_host, target_port),
+        )
 
     raise OSError(f"Too many NetherNet redirects (>{MAX_REDIRECTS})")

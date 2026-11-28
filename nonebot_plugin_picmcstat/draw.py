@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import errno
 import socket
@@ -16,7 +17,7 @@ from pil_utils import BuildImage, Text2Image
 
 from .config import config
 from .const import CODE_COLOR, GAME_MODE_MAP, STROKE_COLOR, ServerType, ServerTypeRaw
-from .nethernet import query_nethernet_http
+from .nethernet import NetherNetStatusResponse, query_nethernet_http
 from .res import DEFAULT_ICON_RES, DIRT_RES, GRASS_RES
 from .terraria import (
     TERRARIA_DEFAULT_PORT,
@@ -404,6 +405,12 @@ def draw_bedrock(res: BedrockStatusResponse, addr: str) -> BytesIO:
         grid.append_line(line)
     if config.show_addr:
         grid.append_line(l_style("测试地址: "), addr)
+    if (
+        config.show_nethernet_target
+        and isinstance(res, NetherNetStatusResponse)
+        and res.final_endpoint
+    ):
+        grid.append_line(l_style("实际节点: "), res.final_endpoint)
     grid.append_line(l_style("协议版本: "), str(res.version.protocol))
     grid.append_line(l_style("游戏版本: "), res.version.name)
     grid.append_line(
@@ -567,10 +574,50 @@ def is_ipv6_unreachable_error(e: BaseException) -> bool:
     return False
 
 
+StatusResponse: TypeAlias = (
+    JavaStatusResponse | BedrockStatusResponse | TerrariaStatusResponse
+)
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    """消费已取消或被放弃任务的异常，避免事件循环打印未检索异常警告。"""
+    if not task.cancelled():
+        task.exception()
+
+
+def _cancel_remaining_tasks(tasks: Sequence[tuple[str, asyncio.Task[Any]]]) -> None:
+    for _, task in tasks:
+        if not task.done():
+            task.add_done_callback(_consume_task_exception)
+            task.cancel()
+        else:
+            _consume_task_exception(task)
+
+
+async def _query_java(
+    ip: str,
+    *,
+    resolve_dns_ipv6: bool | None = None,
+    tries: int = 3,
+) -> JavaStatusResponse:
+    """查询 Java 版服务器状态。"""
+    host, port = await resolve_ip(ip, True, resolve_dns_ipv6=resolve_dns_ipv6)
+    svr = JavaServer(host, port)
+    kw = {"version": config.java_protocol_version}
+    resp = await svr.async_status(tries=tries, **kw)
+    if config.query_twice:
+        try:
+            resp = await svr.async_status(tries=1, **kw)
+        except Exception:
+            pass
+    return resp
+
+
 async def _query_bedrock(
     ip: str,
     *,
     resolve_dns_ipv6: bool | None = None,
+    tries: int = 3,
 ) -> BedrockStatusResponse:
     """查询基岩版服务器状态，兼容 RakNet、NetherNet 以及 HTTPS/重定向反代。"""
     raw_host, raw_port = split_host_port(ip)
@@ -579,23 +626,21 @@ async def _query_bedrock(
     async def _query_standard() -> BedrockStatusResponse:
         host, port = await resolve_ip(ip, False, resolve_dns_ipv6=resolve_dns_ipv6)
         svr = BedrockServer(host, port)
+        resp = await svr.async_status(tries=tries)
         if config.query_twice:
-            await svr.async_status()  # 第一次延迟通常不准
-        return await svr.async_status()
+            try:
+                resp = await svr.async_status(tries=1)
+            except Exception:
+                pass
+        return resp
 
     async def _query_nethernet(*, prefer_https: bool) -> BedrockStatusResponse:
-        if config.query_twice:
-            await query_nethernet_http(
-                raw_host,
-                effective_port,
-                prefer_https=prefer_https,
-                resolve_dns_ipv6=resolve_dns_ipv6,
-            )
         return await query_nethernet_http(
             raw_host,
             effective_port,
             prefer_https=prefer_https,
             resolve_dns_ipv6=resolve_dns_ipv6,
+            measure_twice=config.query_twice,
         )
 
     if effective_port == 443:
@@ -629,47 +674,92 @@ async def _query_bedrock(
             raise std_err from None
 
 
-async def draw(ip: str, svr_type: ServerType) -> BytesIO:
-    async def _inner(t: ServerTypeRaw, *, resolve_dns_ipv6: bool | None = None) -> BytesIO:
-        if t == "je":
-            host, port = await resolve_ip(ip, True, resolve_dns_ipv6=resolve_dns_ipv6)
-            svr = JavaServer(host, port)
-            kw = {"version": config.java_protocol_version}
-            if config.query_twice:
-                await svr.async_status(**kw)  # 第一次延迟通常不准
-            resp = await svr.async_status(**kw)
-            return draw_resp(resp, ip)
+async def _query_by_type(
+    ip: str,
+    svr_type: ServerTypeRaw,
+    *,
+    resolve_dns_ipv6: bool | None = None,
+    tries: int = 3,
+) -> StatusResponse:
+    if svr_type == "je":
+        return await _query_java(ip, resolve_dns_ipv6=resolve_dns_ipv6, tries=tries)
+    if svr_type in {"tr", "tmod"}:
+        return await query_terraria(ip, resolve_dns_ipv6=resolve_dns_ipv6)
+    return await _query_bedrock(ip, resolve_dns_ipv6=resolve_dns_ipv6, tries=tries)
 
-        if t in {"tr", "tmod"}:
-            resp = await query_terraria(ip, resolve_dns_ipv6=resolve_dns_ipv6)
-            return draw_resp(resp, ip)
 
-        resp = await _query_bedrock(ip, resolve_dns_ipv6=resolve_dns_ipv6)
-        return draw_resp(resp, ip)
+async def _can_fallback_ipv4(ip: str, svr_type: ServerTypeRaw) -> bool:
+    """检查当前解析是否实际命中 IPv6 且存在可回退的 IPv4 地址（命中缓存零额外请求）。"""
+    if not config.resolve_dns:
+        return False
+    raw_host, _ = split_host_port(ip)
+    if ":" in raw_host:
+        return False
+    v6_host, _ = await resolve_ip(ip, srv=(svr_type == "je"), resolve_dns_ipv6=True)
+    if ":" not in v6_host:
+        return False
+    v4_host, _ = await resolve_ip(ip, srv=(svr_type == "je"), resolve_dns_ipv6=False)
+    return v4_host != v6_host and ":" not in v4_host
 
-    async def _inner_with_fallback(t: ServerTypeRaw) -> BytesIO:
-        # If IPv6 is disabled, just use IPv4
-        if not config.resolve_dns_ipv6:
-            return await _inner(t, resolve_dns_ipv6=False)
 
-        # Try IPv6 first, fall back to IPv4 if unreachable
-        try:
-            return await _inner(t, resolve_dns_ipv6=True)
-        except Exception as e:
-            if is_ipv6_unreachable_error(e):
-                logger.debug(
-                    f"IPv6 connection failed with {e.__class__.__name__}, "
-                    "falling back to IPv4",
-                )
-                return await _inner(t, resolve_dns_ipv6=False)
-            raise
+async def _query_with_fallback(
+    ip: str,
+    svr_type: ServerTypeRaw,
+    *,
+    tries: int = 3,
+) -> StatusResponse:
+    if not config.resolve_dns_ipv6:
+        return await _query_by_type(ip, svr_type, resolve_dns_ipv6=False, tries=tries)
 
     try:
+        return await _query_by_type(ip, svr_type, resolve_dns_ipv6=True, tries=tries)
+    except Exception as e:
+        should_fallback = (
+            is_ipv6_unreachable_error(e) or isinstance(e, TimeoutError)
+        ) and await _can_fallback_ipv4(ip, svr_type)
+        if should_fallback:
+            logger.debug(
+                f"IPv6 connection failed with {e.__class__.__name__}, "
+                "falling back to IPv4",
+            )
+            return await _query_by_type(ip, svr_type, resolve_dns_ipv6=False, tries=tries)
+        raise
+
+
+async def _query_auto_concurrent(
+    ip: str,
+    auto_order: Sequence[tuple[str, ServerTypeRaw]],
+) -> tuple[StatusResponse | None, list[tuple[str, Exception]]]:
+    """并发探测所有候选协议并按优先级裁决结果。"""
+    tasks = [
+        (label, asyncio.create_task(_query_with_fallback(ip, candidate, tries=1)))
+        for label, candidate in auto_order
+    ]
+    errors: list[tuple[str, Exception]] = []
+    try:
+        for idx, (label, task) in enumerate(tasks):
+            try:
+                resp = await task
+            except Exception as e:
+                logger.debug(f"自动探测{label}服务器状态失败: {e.__class__.__name__}: {e}")
+                errors.append((label, e))
+            else:
+                _cancel_remaining_tasks(tasks[idx + 1 :])
+                return resp, errors
+    except BaseException:
+        _cancel_remaining_tasks(tasks)
+        raise
+    return None, errors
+
+
+async def draw(ip: str, svr_type: ServerType) -> BytesIO:
+    try:
         if not ip:
-            return draw_help(svr_type)
+            return await asyncio.to_thread(draw_help, svr_type)
 
         if svr_type != "auto":
-            return await _inner_with_fallback(svr_type)
+            resp = await _query_with_fallback(ip, svr_type)
+            return await asyncio.to_thread(draw_resp, resp, ip)
 
         # auto: 若显式指定 7777/7878 优先尝试泰拉瑞亚，避免普通 MC 失败耗时增加
         _, raw_port = split_host_port(ip)
@@ -680,19 +770,18 @@ async def draw(ip: str, svr_type: ServerType) -> BytesIO:
             else [("JE", "je"), ("BE", "be")]
             + ([("TR", "tr")] if config.enable_terraria_auto_detect else [])
         )
-        errors: list[tuple[str, Exception]] = []
-        for label, candidate in auto_order:
-            try:
-                return await _inner_with_fallback(candidate)
-            except Exception as e:
-                logger.exception(f"获取{label}服务器状态/画服务器状态图出错")
-                errors.append((label, e))
-        return draw_error(svr_type, *errors, title="所有尝试皆出错")
+        resp, errors = await _query_auto_concurrent(ip, auto_order)
+        if resp is not None:
+            return await asyncio.to_thread(draw_resp, resp, ip)
+
+        summary = "; ".join(f"{label}: {e.__class__.__name__}: {e}" for label, e in errors)
+        logger.warning(f"自动探测服务器状态全部失败 ({ip}): {summary}")
+        return await asyncio.to_thread(draw_error, svr_type, *errors, title="所有尝试皆出错")
 
     except Exception as e:
         logger.exception("获取服务器状态/画服务器状态图出错")
         try:
-            return draw_error(svr_type, e)
+            return await asyncio.to_thread(draw_error, svr_type, e)
         except Exception:
             logger.exception("画异常状态图失败")
             raise
