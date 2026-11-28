@@ -3,7 +3,6 @@ import http.client
 import json
 import socket
 import ssl
-from dataclasses import dataclass
 from time import perf_counter
 from urllib.parse import urljoin, urlparse
 
@@ -19,7 +18,7 @@ from .config import config
 from .util import resolve_host
 
 NETHERNET_PATH = "/v1/join"
-NETHERNET_TIMEOUT = 3.0
+NETHERNET_TIMEOUT = 5.0
 MAX_REDIRECTS = 5
 MAX_RESPONSE_SIZE = 64 * 1024
 REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
@@ -71,25 +70,8 @@ class _ResolvedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-@dataclass(frozen=True)
-class NetherNetStatusResponse(BedrockStatusResponse):
-    """携带最终落地节点信息的基岩版 NetherNet 状态响应。"""
-
-    final_endpoint: str | None = None
-
-
-def _format_endpoint(host: str, port: int) -> str:
-    """格式化最终节点地址（仅保留 host:port，剥离路径与 query）。"""
-    host_part = f"[{host}]" if ":" in host else host
-    return f"{host_part}:{port}"
-
-
-def _parse_nethernet_response(
-    body: bytes,
-    latency: float,
-    final_endpoint: str | None = None,
-) -> NetherNetStatusResponse:
-    """解析 NetherNet /v1/join 返回的 JSON 负载为 NetherNetStatusResponse。"""
+def _parse_nethernet_response(body: bytes, latency: float) -> BedrockStatusResponse:
+    """解析 NetherNet /v1/join 返回的 JSON 负载为 BedrockStatusResponse。"""
     try:
         raw = json.loads(body)
     except ValueError as e:
@@ -119,7 +101,7 @@ def _parse_nethernet_response(
         elif isinstance(game_type, str):
             gamemode = game_type
 
-    return NetherNetStatusResponse(
+    return BedrockStatusResponse(
         players=BedrockStatusPlayers(
             online=require_int("players"),
             max=require_int("maxPlayers"),
@@ -133,7 +115,6 @@ def _parse_nethernet_response(
         latency=latency,
         map_name=map_name,
         gamemode=gamemode,
-        final_endpoint=final_endpoint,
     )
 
 
@@ -212,7 +193,7 @@ async def query_nethernet_http(
     resolve_dns_ipv6: bool | None = None,
     timeout: float = NETHERNET_TIMEOUT,
     measure_twice: bool = False,
-) -> NetherNetStatusResponse:
+) -> BedrockStatusResponse:
     """通过 HTTP/HTTPS（支持 301/302 等跳转）查询基岩版 NetherNet 状态。"""
     current_url = _format_url("https" if prefer_https else "http", host, port, NETHERNET_PATH)
     tried_https = prefer_https
@@ -263,10 +244,6 @@ async def query_nethernet_http(
         if len(body) > MAX_RESPONSE_SIZE:
             raise OSError(f"NetherNet response exceeded {MAX_RESPONSE_SIZE} bytes")
 
-        return _parse_nethernet_response(
-            body,
-            latency,
-            final_endpoint=_format_endpoint(target_host, target_port),
-        )
+        return _parse_nethernet_response(body, latency)
 
     raise OSError(f"Too many NetherNet redirects (>{MAX_REDIRECTS})")

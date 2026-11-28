@@ -5,11 +5,13 @@ import socket
 from collections.abc import Sequence
 from functools import partial
 from io import BytesIO
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Optional, TypeAlias, Union, cast
 
 from mcstatus import BedrockServer, JavaServer
 from mcstatus.motd import Motd
 from mcstatus.responses import BedrockStatusResponse, JavaStatusResponse
+from mcstatus.server import BedrockTransport
 from nonebot import get_driver
 from nonebot.log import logger
 from PIL.Image import Resampling
@@ -17,7 +19,7 @@ from pil_utils import BuildImage, Text2Image
 
 from .config import config
 from .const import CODE_COLOR, GAME_MODE_MAP, STROKE_COLOR, ServerType, ServerTypeRaw
-from .nethernet import NetherNetStatusResponse, query_nethernet_http
+from .nethernet import query_nethernet_http
 from .res import DEFAULT_ICON_RES, DIRT_RES, GRASS_RES
 from .terraria import (
     TERRARIA_DEFAULT_PORT,
@@ -405,12 +407,6 @@ def draw_bedrock(res: BedrockStatusResponse, addr: str) -> BytesIO:
         grid.append_line(line)
     if config.show_addr:
         grid.append_line(l_style("测试地址: "), addr)
-    if (
-        config.show_nethernet_target
-        and isinstance(res, NetherNetStatusResponse)
-        and res.final_endpoint
-    ):
-        grid.append_line(l_style("实际节点: "), res.final_endpoint)
     grid.append_line(l_style("协议版本: "), str(res.version.protocol))
     grid.append_line(l_style("游戏版本: "), res.version.name)
     grid.append_line(
@@ -579,6 +575,17 @@ StatusResponse: TypeAlias = (
 )
 
 
+def is_timeout_error(e: BaseException) -> bool:
+    """递归判断异常（含 ExceptionGroup 与 __cause__）是否包含超时错误。"""
+    if isinstance(e, TimeoutError):
+        return True
+    if isinstance(e, BaseExceptionGroup):
+        return any(is_timeout_error(sub) for sub in e.exceptions)
+    if e.__cause__:
+        return is_timeout_error(e.__cause__)
+    return False
+
+
 def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     """消费已取消或被放弃任务的异常，避免事件循环打印未检索异常警告。"""
     if not task.cancelled():
@@ -625,7 +632,7 @@ async def _query_bedrock(
 
     async def _query_standard() -> BedrockStatusResponse:
         host, port = await resolve_ip(ip, False, resolve_dns_ipv6=resolve_dns_ipv6)
-        svr = BedrockServer(host, port)
+        svr = BedrockServer(host, port, transport=BedrockTransport.RAKNET)
         resp = await svr.async_status(tries=tries)
         if config.query_twice:
             try:
@@ -647,13 +654,24 @@ async def _query_bedrock(
         try:
             return await _query_nethernet(prefer_https=True)
         except Exception as https_err:
-            if is_ipv6_unreachable_error(https_err) or "Server returned HTTP" in str(https_err):
+            if (
+                is_ipv6_unreachable_error(https_err)
+                or is_timeout_error(https_err)
+                or "Server returned HTTP" in str(https_err)
+            ):
                 raise
             logger.debug(
                 f"HTTPS NetherNet query failed for {ip}: "
                 f"{https_err.__class__.__name__}: {https_err}",
             )
-            return await _query_standard()
+            try:
+                return await _query_standard()
+            except Exception as std_err:
+                logger.debug(
+                    f"Standard Bedrock fallback failed for {ip}: "
+                    f"{std_err.__class__.__name__}: {std_err}",
+                )
+                raise https_err from None
 
     try:
         return await _query_standard()
@@ -715,7 +733,7 @@ async def _query_with_fallback(
         return await _query_by_type(ip, svr_type, resolve_dns_ipv6=True, tries=tries)
     except Exception as e:
         should_fallback = (
-            is_ipv6_unreachable_error(e) or isinstance(e, TimeoutError)
+            is_ipv6_unreachable_error(e) or is_timeout_error(e)
         ) and await _can_fallback_ipv4(ip, svr_type)
         if should_fallback:
             logger.debug(
@@ -726,30 +744,75 @@ async def _query_with_fallback(
         raise
 
 
+BEDROCK_PREFERRED_PORTS = frozenset({19132, 19133, 443})
+TERRARIA_PREFERRED_PORTS = frozenset({TERRARIA_DEFAULT_PORT, TSHOCK_REST_DEFAULT_PORT})
+AUTO_PRIORITY_GRACE_SECONDS = 0.4
+
+
+def _get_auto_order(ip: str) -> list[tuple[str, ServerTypeRaw]]:
+    """根据显式端口决定自动探测优先级（443/19132/19133 优先 BE，7777/7878 优先 TR）。"""
+    _, raw_port = split_host_port(ip)
+    if raw_port in TERRARIA_PREFERRED_PORTS:
+        return [("TR", "tr"), ("JE", "je"), ("BE", "be")]
+    extra_tr: list[tuple[str, ServerTypeRaw]] = (
+        [("TR", "tr")] if config.enable_terraria_auto_detect else []
+    )
+    if raw_port in BEDROCK_PREFERRED_PORTS:
+        return [("BE", "be"), ("JE", "je"), *extra_tr]
+    return [("JE", "je"), ("BE", "be"), *extra_tr]
+
+
 async def _query_auto_concurrent(
     ip: str,
     auto_order: Sequence[tuple[str, ServerTypeRaw]],
+    *,
+    grace_seconds: float = AUTO_PRIORITY_GRACE_SECONDS,
 ) -> tuple[StatusResponse | None, list[tuple[str, Exception]]]:
-    """并发探测所有候选协议并按优先级裁决结果。"""
+    """并发探测所有候选协议；低优先级先成功时仅等待高优先级短宽限期，兼顾速度与互通服稳定性。"""
     tasks = [
         (label, asyncio.create_task(_query_with_fallback(ip, candidate, tries=1)))
         for label, candidate in auto_order
     ]
-    errors: list[tuple[str, Exception]] = []
+    idx_by_task = {task: idx for idx, (_, task) in enumerate(tasks)}
+    pending: set[asyncio.Task[StatusResponse]] = set(idx_by_task)
+    results: dict[int, StatusResponse] = {}
+    errors: dict[int, Exception] = {}
+    grace_deadline: float | None = None
+
     try:
-        for idx, (label, task) in enumerate(tasks):
-            try:
-                resp = await task
-            except Exception as e:
-                logger.debug(f"自动探测{label}服务器状态失败: {e.__class__.__name__}: {e}")
-                errors.append((label, e))
-            else:
-                _cancel_remaining_tasks(tasks[idx + 1 :])
-                return resp, errors
-    except BaseException:
-        _cancel_remaining_tasks(tasks)
-        raise
-    return None, errors
+        while pending:
+            timeout: float | None = None
+            if results:
+                best_ok = min(results)
+                if not any(idx_by_task[t] < best_ok for t in pending):
+                    return results[best_ok], []
+                if grace_deadline is None:
+                    grace_deadline = monotonic() + grace_seconds
+                timeout = grace_deadline - monotonic()
+                if timeout <= 0:
+                    return results[best_ok], []
+
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                idx = idx_by_task[task]
+                label = tasks[idx][0]
+                exc = task.exception()
+                if exc is None:
+                    results[idx] = task.result()
+                elif isinstance(exc, Exception):
+                    logger.debug(f"自动探测{label}服务器状态失败: {exc.__class__.__name__}: {exc}")
+                    errors[idx] = exc
+    finally:
+        _cancel_remaining_tasks([(tasks[idx_by_task[t]][0], t) for t in pending])
+
+    if results:
+        return results[min(results)], []
+    ordered_errors = [(label, errors[i]) for i, (label, _) in enumerate(tasks) if i in errors]
+    return None, ordered_errors
 
 
 async def draw(ip: str, svr_type: ServerType) -> BytesIO:
@@ -761,15 +824,7 @@ async def draw(ip: str, svr_type: ServerType) -> BytesIO:
             resp = await _query_with_fallback(ip, svr_type)
             return await asyncio.to_thread(draw_resp, resp, ip)
 
-        # auto: 若显式指定 7777/7878 优先尝试泰拉瑞亚，避免普通 MC 失败耗时增加
-        _, raw_port = split_host_port(ip)
-        is_tr_port = raw_port in {TERRARIA_DEFAULT_PORT, TSHOCK_REST_DEFAULT_PORT}
-        auto_order: list[tuple[str, ServerTypeRaw]] = (
-            [("TR", "tr"), ("JE", "je"), ("BE", "be")]
-            if is_tr_port
-            else [("JE", "je"), ("BE", "be")]
-            + ([("TR", "tr")] if config.enable_terraria_auto_detect else [])
-        )
+        auto_order = _get_auto_order(ip)
         resp, errors = await _query_auto_concurrent(ip, auto_order)
         if resp is not None:
             return await asyncio.to_thread(draw_resp, resp, ip)

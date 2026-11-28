@@ -18,7 +18,6 @@ class ShortcutType(BaseModel):
 class ConfigClass(BaseModel):
     font: list[str] = ["Minecraft Seven", "unifont"]
     show_addr: bool = False
-    show_nethernet_target: bool = False
     show_delay: bool = True
     show_mods: bool = False
     reply_target: bool = True
